@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# 本机密钥（config.py 里有 API Key，不提交）
+config.py
+.env
+.env.*
+
+# 运行时生成的数据（Chroma 向量库等）
+data/
+*.log
+
+# 评测语料与题库（含公司内部资料，不公开）
+eval/chunks.txt
+eval/set.json
+
+# IDE / 系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 前端依赖与构建产物
+web/node_modules/
+web/dist/
+web/.vite/
