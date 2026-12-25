@@ -37,7 +37,8 @@ TOOLS= [{
         }
     }
 },
-{   "type": "function",
+{
+    "type": "function",
     "function": {
         "name": "calculate",
         "description": (
@@ -57,6 +58,27 @@ TOOLS= [{
         }
     }
 
+},
+{
+    "type": "function",
+    "function": {
+        "name": "delete_document",
+        "description": (
+            "删除知识库中某份文档的全部片段，属于危险操作。"
+            "只有用户明确要求删除某份文档时才调用；"
+            "不确定文件名时先调 list_documents 查。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": "要删除的文档文件名，和 list_documents 显示的一致",
+                }
+            },
+            "required": ["filename"]
+        }
+    }
 }
 ]
 
@@ -123,8 +145,26 @@ async def _calculate(expression: str) -> str:
 
 
 
+async def _delete_document(filename: str) -> str:
+    """删除知识库中某份文档的全部片段（危险操作，执行前要等用户确认）"""
+    from rag.store import stats,delete_by_filename
+
+    s = stats()
+    files = s.get("files", {})
+    if filename not in files:
+        name = "、".join(files) or "(暂无文档)"
+        return f"删除失败：没有找到文档{filename}。 当前文档{name}"
+
+    n = files[filename]
+    delete_by_filename(filename)
+
+    return f"已删除文档{filename},共移除{n}段"
+
+DANGEROUS_TOOLS = {"delete_document"}
+
 IMPL = {
     "search_knowledge_base": _search_knowledge_base,
     "list_documents": _list_documents,
     "calculate": _calculate,
+    "delete_document": _delete_document,
 }

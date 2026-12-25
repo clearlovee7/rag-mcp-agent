@@ -2,8 +2,10 @@
 import json
 import asyncio
 import time
+import uuid                                   # ★ 生成确认编号 confirm_id
 
 from contextlib import AsyncExitStack         # 托管异步资源，类似 async with，但不用缩进整段代码
+
 from mcp import Client
 
 from services.mcp_client import server_params,list_openai_tools,maks_mcp_fn
@@ -13,12 +15,18 @@ from fastapi.responses import StreamingResponse    # ★ 流式响应专用
 from pydantic import BaseModel
 
 import config
-from agent.tools import IMPL,TOOLS
+from agent.tools import IMPL,TOOLS,DANGEROUS_TOOLS
 # from rag.store import search
 from rag.retrieve import retrieve
 from services.llm import stream_chat
 
 router = APIRouter()
+
+PENDING_CONFIRMS: dict[str, asyncio.Future] = {}       # confirm_id → 等待用户决定的 Future
+
+class ConfirmReq(BaseModel):
+    confirm_id: str
+    approved: bool                                     # True=允许，False=拒绝
 
 class ChatReq(BaseModel):
     messages: list[dict]
@@ -116,34 +124,112 @@ async def chat(req: ChatReq):
 
                     yield sse({"type": "tool_call", "id": call["id"], "name": name, "args": args})
 
+
+
+
+                # results = await asyncio.gather(
+                #     *(run_tool(name,args,fn) for call,name,args,fn in jobs)
+                # )
+
+
+                # for (call, name, args, fn) , (ok, result, ms) in zip(jobs,results):
+                #
+                #     yield sse({"type": "tool_result", "id": call["id"], "name": name, "ok": ok,  "ms": ms})
+                #
+                #     if isinstance(result, dict):
+                #         if result.get("references"):
+                #             yield sse({
+                #                         "type": "references",
+                #                         "items": result["references"],
+                #                     })
+                #         text = result.get("text","")
+                #     else:
+                #         text = str(result)
+                #
+                #     working.append({"role": "tool", "tool_call_id": call["id"], "content": text})
+
+                approved_jobs = []            # 允许执行的调用列表
+                cancelled = {}                # call_id → 取消时回填给模型
+
+                for job in jobs:
+                    call, name, args, fn = job
+                    if name not in DANGEROUS_TOOLS:
+                        approved_jobs.append(job)           # 普通工具不用确认，直接放行
+                        continue
+
+                    confirm_id = uuid.uuid4().hex
+                    future = asyncio.get_running_loop().create_future()
+                    PENDING_CONFIRMS[confirm_id] = future
+
+                    yield sse({
+                        "type": "tool_confirm",
+                        "id": confirm_id,
+                        "tool_call_id": call["id"],
+                        "name": name,
+                        "args": args
+                    })
+
+                    try:
+                        approved = await asyncio.wait_for(future, timeout=config.CONFIRM_TIMEOUT)
+
+                    except asyncio.TimeoutError:
+                        approved = False
+                    finally:
+                        PENDING_CONFIRMS.pop(confirm_id, None)
+
+
+                    if approved:
+                        approved_jobs.append(job)
+                    else:
+                        cancelled[call["id"]] = (
+                            f"用户未批准执行 {name}，操作已取消，没有产生任何修改。"
+                        )
+
                 results = await asyncio.gather(
-                    *(run_tool(name,args,fn) for call,name,args,fn in jobs)
+                    *(run_tool(name, args, fn) for call, name, args, fn in approved_jobs),
                 )
+                result_by_call = {
+                    job[0]["id"]:res for job, res in zip(approved_jobs, results)
+                }
 
+                for call, name, args, fn in jobs:
+                    if call["id"] in cancelled:
+                        yield sse({
+                            "type": "tool_result",
+                            "id": call["id"],
+                            "name": name,
+                            "ok": False,
+                            "ms": 0,
+                            "cancelled": True             # 前端可显示「已取消」
+                        })
 
-                # for call in pending:
-                #     name = call["function"]["name"]
-                #     args = json.loads(call["function"]["arguments"] or "{}")
-                #     fn = IMPL.get(name)
-                #
-                #     yield sse({"type": "tool_call", "name": name, "args": args})
-                #
-                #     result = await fn(**args) if fn else f"未知工具：{name}"
-                for (call, name, args, fn) , (ok, result, ms) in zip(jobs,results):
+                        working.append({
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": cancelled[call["id"]],
+                        })
 
-                    yield sse({"type": "tool_result", "id": call["id"], "name": name, "ok": ok,  "ms": ms})
+                        continue
+
+                    ok, result, ms = result_by_call[call["id"]]
+                    yield sse({
+                        "type": "tool_result",
+                        "id": call["id"],
+                        "name": name,
+                        "ok": ok,
+                        "ms": ms,
+                    })
 
                     if isinstance(result, dict):
                         if result.get("references"):
-                            yield sse({
-                                        "type": "references",
-                                        "items": result["references"],
-                                    })
-                        text = result.get("text","")
+                            yield sse({"type": "references", "items": result["references"]})
+                        text = result.get("text", "")
                     else:
                         text = str(result)
 
-                    working.append({"role": "tool", "tool_call_id": call["id"], "content": text})
+
+                    working.append({"role":"tool", "tool_call_id": call["id"], "content": text})
+
 
             if not finished:
                 # ---------- 第 2 轮：不带工具，纯生成 ----------
@@ -193,3 +279,14 @@ async def chat(req: ChatReq):
 
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.post("/api/chat/confirm")
+async def confirm(req: ConfirmReq):
+    """前端点击允许/拒绝后调用，唤醒正在等待的 /api/chat 流"""
+    fut = PENDING_CONFIRMS.get(req.confirm_id)
+    if fut is None or fut.done():
+        return {"ok": False, "error": "确认已过期或不存在"}
+
+    fut.set_result(req.approved)
+    return {"ok": True}

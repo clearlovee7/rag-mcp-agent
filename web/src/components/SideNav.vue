@@ -1,81 +1,182 @@
 <template>
-  <aside class="side-nav">
-    <div class="brand">
-      <span class="brand-mark"><span class="brand-core"></span></span>
-      <div class="brand-text">
-        <span class="brand-name">RAG Chat</span>
-        <span class="brand-sub">知识库助手</span>
-      </div>
+  <aside class="side-nav" :class="{ 'is-open': mobileNavOpen }" aria-label="主导航">
+    <div class="brand-row">
+      <RouterLink to="/" class="brand" @click="closeMobileNav">
+        <span class="brand-mark">
+          <AppIcon name="brand" :size="18" />
+        </span>
+        <div class="brand-copy">
+          <span class="brand-name">RAG Chat</span>
+          <span class="brand-sub">知识库工作台</span>
+        </div>
+      </RouterLink>
+
+      <button
+        type="button"
+        class="close-drawer-btn"
+        aria-label="关闭导航"
+        @click="closeMobileNav"
+      >
+        <AppIcon name="x" :size="16" />
+      </button>
     </div>
 
-    <p class="nav-label">Workspace</p>
+    <nav class="nav-body">
+      <div class="nav-group">
+        <p class="nav-heading">工作区</p>
+        <RouterLink
+          to="/"
+          class="nav-item"
+          :class="{ 'is-active': route.path === '/' }"
+          @click="closeMobileNav"
+        >
+          <span class="nav-icon"><AppIcon name="chat" :size="16" /></span>
+          <span class="nav-label">对话</span>
+        </RouterLink>
 
-    <el-menu :default-active="route.path" router class="side-menu">
-      <el-menu-item index="/">
-        <el-icon><ChatDotRound /></el-icon>
-        <span>对话</span>
-      </el-menu-item>
-      <el-menu-item index="/knowledge">
-        <el-icon><Folder /></el-icon>
-        <span>知识库</span>
-      </el-menu-item>
-    </el-menu>
+        <RouterLink
+          to="/knowledge"
+          class="nav-item"
+          :class="{ 'is-active': route.path === '/knowledge' }"
+          @click="closeMobileNav"
+        >
+          <span class="nav-icon"><AppIcon name="folder" :size="16" /></span>
+          <span class="nav-label">知识库</span>
+          <span v-if="storeLoaded" class="nav-count tnum">{{ storeTotal }}</span>
+        </RouterLink>
+      </div>
+
+      <div class="nav-group corpus-group">
+        <div class="nav-heading-row">
+          <p class="nav-heading">已索引文档</p>
+          <span v-if="storeLoaded" class="heading-meta tnum">{{ fileCount }} 份</span>
+        </div>
+
+        <div v-if="!storeLoaded && storeLoading" class="corpus-note">读取库状态…</div>
+        <div v-else-if="fileEntries.length === 0" class="corpus-empty">
+          <p class="corpus-note">暂未入库文档</p>
+          <RouterLink to="/knowledge" class="corpus-link" @click="closeMobileNav">
+            前往上传
+          </RouterLink>
+        </div>
+
+        <ul v-else class="corpus-list">
+          <li v-for="[name, count] in previewFiles" :key="name" class="corpus-row">
+            <RouterLink
+              :to="{ path: '/', query: { prompt: `请概括《${name}》的核心内容` } }"
+              class="corpus-item"
+              :title="`围绕「${name}」提问（${count} 段）`"
+              @click="closeMobileNav"
+            >
+              <span class="corpus-name">{{ name }}</span>
+              <span class="corpus-chunks tnum">{{ count }}</span>
+            </RouterLink>
+          </li>
+          <li v-if="fileEntries.length > 5" class="corpus-more">
+            <RouterLink to="/knowledge" class="corpus-link" @click="closeMobileNav">
+              查看全部 {{ fileEntries.length }} 份文档
+            </RouterLink>
+          </li>
+        </ul>
+      </div>
+    </nav>
 
     <div class="side-foot">
-      <span class="pulse"></span>
-      <span>SSE · 实时流式</span>
+      <button
+        type="button"
+        class="status-btn"
+        :title="statusTitle"
+        @click="refreshStatus"
+      >
+        <span class="status-dot" :class="`is-${serverStatus}`"></span>
+        <span class="status-text">{{ statusLabel }}</span>
+        <span class="status-protocol">SSE</span>
+      </button>
     </div>
   </aside>
 </template>
 
 <script setup lang="ts">
-import { useRoute } from 'vue-router'
+import { computed } from 'vue'
+import { useRoute, RouterLink } from 'vue-router'
+import AppIcon from '@/components/AppIcon.vue'
+import { useLayout } from '@/composables/useLayout'
+import { useStoreInfo } from '@/composables/useStoreInfo'
 
 const route = useRoute()
+const { mobileNavOpen, closeMobileNav } = useLayout()
+const {
+  storeTotal,
+  storeLoaded,
+  storeLoading,
+  serverStatus,
+  fileEntries,
+  fileCount,
+  fetchStoreInfo,
+} = useStoreInfo()
+
+const previewFiles = computed(() => fileEntries.value.slice(0, 5))
+
+const statusLabel = computed(() => {
+  if (serverStatus.value === 'online') return '后端已连接'
+  if (serverStatus.value === 'offline') return '后端未连接'
+  return '检测连接…'
+})
+
+const statusTitle = computed(() =>
+  serverStatus.value === 'offline' ? '点击重新检测后端服务' : '点击刷新知识库与服务状态',
+)
+
+function refreshStatus() {
+  fetchStoreInfo()
+}
 </script>
 
-<style lang="scss">
+<style scoped lang="scss">
 .side-nav {
-  width: 232px;
+  width: var(--sidebar-width);
   flex-shrink: 0;
-  background: linear-gradient(180deg, #0d0d10 0%, #0a0a0c 100%);
-  border-right: 1px solid var(--line);
+  background: var(--bg-deep);
+  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
+  height: 100%;
+  user-select: none;
 }
 
-/* ---------- 品牌 ---------- */
+.brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: var(--topbar-height);
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
 .brand {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 20px 20px 19px;
-  border-bottom: 1px solid var(--line);
+  gap: 10px;
+  text-decoration: none;
+  min-width: 0;
 }
 
 .brand-mark {
   width: 28px;
   height: 28px;
-  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--accent);
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--accent-line);
-  border-radius: 9px;
-  background: var(--accent-dim);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05);
+  flex-shrink: 0;
 }
 
-.brand-core {
-  width: 7px;
-  height: 7px;
-  border-radius: 2px;
-  background: var(--accent);
-  transform: rotate(45deg);
-  box-shadow: 0 0 10px var(--accent-glow);
-}
-
-.brand-text {
+.brand-copy {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -83,111 +184,284 @@ const route = useRoute()
 }
 
 .brand-name {
-  font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
-  letter-spacing: .04em;
-  color: var(--text);
+  line-height: 1.1;
+  color: var(--text-primary);
 }
 
 .brand-sub {
-  font-size: 10.5px;
-  letter-spacing: .02em;
-  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.1;
+  color: var(--text-muted);
 }
 
-/* ---------- 导航标签 ---------- */
-.nav-label {
-  padding: 18px 20px 6px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: .16em;
-  text-transform: uppercase;
-  color: var(--text-3);
-}
-
-/* ---------- 菜单 ---------- */
-.side-menu {
-  --el-menu-bg-color: transparent;
-  --el-menu-hover-bg-color: transparent;
-  flex: 1;
-  border-right: none;
+.close-drawer-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   background: transparent;
-  padding: 2px 0;
+  color: var(--text-muted);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--surface-raised);
+    color: var(--text-primary);
+  }
 }
 
-.side-menu .el-menu-item {
-  height: 40px;
-  line-height: 40px;
-  margin: 2px 12px;
-  padding-left: 14px !important;
-  border-radius: 10px;
+.nav-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nav-heading-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 4px;
+}
+
+.nav-heading {
+  padding: 0 8px 4px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.nav-heading-row .nav-heading {
+  padding: 0;
+}
+
+.heading-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 400;
+  transition: color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+
+  &:hover {
+    background: var(--surface);
+    color: var(--text-primary);
+  }
+
+  &.is-active {
+    background: var(--surface-raised);
+    border-color: var(--border);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
+    font-weight: 500;
+
+    .nav-icon {
+      color: var(--accent);
+    }
+  }
+}
+
+.nav-icon {
+  width: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.corpus-group {
+  min-height: 0;
+}
+
+.corpus-empty {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.corpus-note {
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.corpus-empty .corpus-note {
+  padding: 0;
+}
+
+.corpus-link {
+  font-size: 12px;
+  color: var(--accent-text);
+  text-decoration: none;
+
+  &:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+}
+
+.corpus-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.corpus-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  text-decoration: none;
   font-size: 13px;
-  color: var(--text-2);
-  position: relative;
-  transition: color .15s, background .15s;
+  transition: color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+
+  &:hover {
+    background: var(--surface);
+    color: var(--text-primary);
+  }
 }
 
-.side-menu .el-menu-item .el-icon {
-  font-size: 15px;
-  width: 15px;
-  margin-right: 9px;
+.corpus-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.side-menu .el-menu-item:hover {
-  background: var(--surface-2);
-  color: var(--text);
+.corpus-chunks {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
-.side-menu .el-menu-item.is-active {
-  background: linear-gradient(90deg, var(--accent-dim), rgba(240, 179, 92, .02));
-  color: var(--accent-2);
-  font-weight: 500;
+.corpus-more {
+  padding: 6px 8px 0;
 }
 
-.side-menu .el-menu-item.is-active::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 11px;
-  bottom: 11px;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 8px var(--accent-glow);
-}
-
-/* ---------- 底部状态 ---------- */
 .side-foot {
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.status-btn {
+  width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 14px 20px;
-  border-top: 1px solid var(--line);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: .02em;
-  color: var(--text-3);
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+
+  &:hover {
+    background: var(--surface);
+    border-color: var(--border);
+    color: var(--text-secondary);
+  }
 }
 
-.pulse {
-  width: 5px;
-  height: 5px;
+.status-dot {
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: var(--ok);
-  box-shadow: 0 0 8px rgba(99, 214, 154, .6);
-  animation: pulse 2s ease-in-out infinite;
-}
+  flex-shrink: 0;
+  background: var(--text-muted);
 
-@keyframes pulse {
-
-  0%,
-  100% {
-    opacity: 1;
+  &.is-online {
+    background: var(--ok);
   }
 
-  50% {
-    opacity: .3;
+  &.is-offline {
+    background: var(--danger);
+  }
+}
+
+.status-text {
+  flex: 1;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.status-protocol {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+@media (max-width: 860px) {
+  .side-nav {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 40;
+    transform: translateX(-100%);
+    transition: transform var(--dur-med) var(--ease);
+    box-shadow: 16px 0 40px rgba(0, 0, 0, 0.45);
+
+    &.is-open {
+      transform: translateX(0);
+    }
+  }
+
+  .close-drawer-btn {
+    display: inline-flex;
   }
 }
 </style>

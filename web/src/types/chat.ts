@@ -7,10 +7,10 @@ export interface RefMeta {
   total?: number      // 该文档一共几段
 }
 
-//引用来源片段
+// 引用来源片段
 export interface RefItem {
-  text: string;
-  score: number;
+  text: string
+  score: number
   meta?: RefMeta
 }
 
@@ -19,31 +19,36 @@ export interface ToolStep {
   id: string
   name: string
   args: Record<string, unknown>
-  status: 'running' | 'done' | 'failed'
+  status: 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'
   ms?: number
+  confirmId?: string
 }
 
-//一条消息
+// 一条消息
 export interface ChatMessage {
-  role: 'user' | 'assistant',
-  content: string,
-  thinking?: string,
-  steps?: ToolStep[],
-  references?: RefItem[],
-  isError?: boolean,
+  id?: string
+  role: 'user' | 'assistant'
+  content: string
+  thinking?: string
+  steps?: ToolStep[]
+  references?: RefItem[]
+  isError?: boolean
+  stopped?: boolean
 }
 
 // SSE 流里每一帧的 JSON 结构
 export interface SseChunk {
   error?: string
-  type?: 'references' | 'tool_call' | 'tool_result'
+  type?: 'references' | 'tool_call' | 'tool_result' | 'tool_confirm'
   items?: RefItem[]
-  id?: string         // tool_call / tool_result 帧：一次工具调用的唯一 id
-  name?: string       // tool_call / tool_result 帧：工具名
-  args?: Record<string, unknown>   // tool_call 帧：工具参数
-  query?: string      // 旧版 tool_call 帧：检索词
-  ok?: boolean        // tool_result 帧：工具是否成功
-  ms?: number         // tool_result 帧：耗时（毫秒）
+  id?: string
+  tool_call_id?: string
+  name?: string
+  args?: Record<string, unknown>
+  query?: string
+  ok?: boolean
+  cancelled?: boolean
+  ms?: number
   choices?: Array<{
     delta?: {
       content?: string

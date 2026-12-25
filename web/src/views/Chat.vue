@@ -1,226 +1,456 @@
 <template>
-  <div class="chat-page">
-    <SideNav />
+  <div class="chat-view">
+    <header class="page-top">
+      <div class="top-left">
+        <button
+          type="button"
+          class="mobile-menu-btn"
+          aria-label="打开导航菜单"
+          @click="openMobileNav"
+        >
+          <AppIcon name="menu" :size="16" />
+        </button>
+        <h1 class="top-title">对话</h1>
+        <span class="top-sep" aria-hidden="true"></span>
+        <span class="top-meta">{{ headerMeta }}</span>
+      </div>
 
-    <div class="chat-main">
-      <header class="page-top">
-        <div class="top-info">
-          <span class="top-eyebrow">CHAT</span>
-          <h2 class="top-title">对话</h2>
-          <span class="top-meta">{{ messages.length }} 条消息</span>
-        </div>
-        <button class="ghost-btn" type="button" @click="clearChat">
-          <el-icon><Delete /></el-icon>
+      <div class="top-actions">
+        <button
+          type="button"
+          class="btn btn-ghost"
+          :disabled="messages.length === 0"
+          @click="confirmClearChat"
+        >
+          <AppIcon name="trash" :size="15" />
           <span>清空对话</span>
         </button>
-      </header>
+      </div>
+    </header>
 
-      <main class="chat" ref="chatBox">
-        <div v-if="messages.length === 0" class="empty">
-          <div class="empty-mark">◈</div>
-          <p class="empty-eyebrow">KNOWLEDGE ASSISTANT</p>
-          <h3 class="empty-title">开始一段对话</h3>
-          <p class="empty-sub">基于已入库文档回答，每条答案都能回溯到原文段落</p>
+    <div class="chat-body">
+      <main ref="chatBox" class="chat-scroll scroll-area" @scroll.passive="onChatScroll">
+        <!-- Empty state -->
+        <section v-if="messages.length === 0" class="empty-state">
+          <div class="empty-head">
+            <h2 class="empty-title">向知识库提问</h2>
+            <p class="empty-desc">
+              基于已入库文档与工具链路作答，展开执行过程即可核查检索结果与原文段落
+            </p>
+          </div>
 
-          <div class="suggest-list">
+          <div class="corpus-strip">
+            <AppIcon name="layers" :size="15" class="corpus-strip-icon" />
+            <template v-if="storeLoaded && fileCount > 0">
+              <span class="tnum">当前已索引 {{ fileCount }} 份文档，共 {{ storeTotal }} 段</span>
+              <RouterLink to="/knowledge" class="strip-link">管理知识库</RouterLink>
+            </template>
+            <template v-else-if="storeLoaded">
+              <span>知识库暂无文档，问答将仅使用通用模型与内置工具</span>
+              <RouterLink to="/knowledge" class="strip-link">上传文档</RouterLink>
+            </template>
+            <template v-else>
+              <span>正在读取知识库状态…</span>
+            </template>
+          </div>
+
+          <div class="preset-grid">
             <button
-              v-for="q in presets"
-              :key="q"
+              v-for="(item, idx) in presets"
+              :key="item.text"
               type="button"
-              class="suggest-chip"
-              @click="askPreset(q)"
+              class="preset-card"
+              @click="askPreset(item.text)"
             >
-              {{ q }}
+              <span class="preset-idx tnum">{{ String(idx + 1).padStart(2, '0') }}</span>
+              <div class="preset-copy">
+                <span class="preset-text">{{ item.text }}</span>
+                <span class="preset-tag">{{ item.hint }}</span>
+              </div>
+              <AppIcon name="arrow-up-right" :size="15" class="preset-arrow" />
             </button>
           </div>
+        </section>
 
-          <p class="empty-tip">Enter 发送 · Shift + Enter 换行</p>
+        <!-- Message stream -->
+        <div v-else class="msg-list">
+          <ChatMessageItem
+            v-for="(msg, i) in messages"
+            :key="msg.id ?? i"
+            :message="msg"
+            :is-streaming="loading && i === messages.length - 1"
+            :is-latest="i === messages.length - 1"
+            :confirming-id="confirmingId"
+            :can-regenerate="msg.role === 'assistant' && i === messages.length - 1"
+            :disabled="loading"
+            @confirm="confirmStep"
+            @regenerate="regenerateLast"
+            @edit-prompt="fillPrompt"
+          />
         </div>
-
-        <template v-for="(msg, i) in messages" :key="i">
-          <div v-if="msg.role === 'user'" class="row user">
-            <div class="bubble user-bubble">{{ msg.content }}</div>
-          </div>
-
-          <template v-else>
-            <details
-              v-if="msg.steps?.length || msg.thinking"
-              class="thinking-box"
-              :open="loading && i === messages.length - 1"
-            >
-              <summary>
-                执行过程
-                <template v-if="msg.steps?.length">· {{ msg.steps.length }} 个工具</template>
-              </summary>
-
-              <div v-if="msg.steps?.length" class="tool-steps">
-                <div
-                  v-for="step in msg.steps"
-                  :key="step.id"
-                  class="tool-step"
-                  :class="`is-${step.status}`"
-                >
-                  <span class="tool-dot"></span>
-                  <span class="tool-name">{{ step.name }}</span>
-                  <span class="tool-args">{{ toolArgText(step.args) }}</span>
-                  <span class="tool-state">
-                    <template v-if="step.status === 'running'">调用中…</template>
-                    <template v-else-if="step.status === 'done'">完成 {{ formatMs(step.ms) }}</template>
-                    <template v-else>失败 {{ formatMs(step.ms) }}</template>
-                  </span>
-                </div>
-              </div>
-
-              <div v-else class="thinking-body">{{ msg.thinking }}</div>
-            </details>
-
-            <div class="row ai">
-              <span class="ai-avatar">◈</span>
-              <div class="bubble ai-bubble" :class="{ 'bubble-error': msg.isError }">
-                <template v-if="msg.isError">{{ msg.content }}</template>
-                <div v-else-if="msg.content" class="md-body" v-html="renderMarkdown(msg.content)"></div>
-                <span v-else class="thinking-hint">正在思考</span>
-                <span v-if="loading && i === messages.length - 1 && msg.content" class="cursor"></span>
-              </div>
-            </div>
-
-            <details v-if="msg.references?.length" class="refs-box">
-              <summary>参考来源 · {{ msg.references.length }} 段</summary>
-              <div class="refs-list">
-                <div v-for="(r, ri) in msg.references" :key="ri" class="ref-item">
-                  <span class="ref-idx">{{ String(ri + 1).padStart(2, '0') }}</span>
-                  <div class="ref-body">
-                    <div class="ref-src">
-                      <span v-if="r.meta?.filename" class="ref-file">{{ r.meta.filename }}</span>
-                      <span v-if="r.meta?.chunk !== undefined" class="ref-loc">
-                        第 {{ r.meta.chunk + 1 }} 段<template v-if="r.meta.total"> / 共 {{ r.meta.total }} 段</template>
-                      </span>
-                      <span class="ref-score">{{ r.score.toFixed(3) }}</span>
-                    </div>
-                    <div class="ref-text">{{ r.text }}</div>
-                  </div>
-                </div>
-              </div>
-            </details>
-          </template>
-        </template>
       </main>
 
-      <footer class="input-bar">
-        <div class="composer">
+      <!-- Scroll to bottom floating pill -->
+      <button
+        v-if="showScrollBtn && messages.length > 0"
+        type="button"
+        class="scroll-bottom-btn"
+        aria-label="滚动到底部"
+        @click="scrollToBottom(true)"
+      >
+        <AppIcon name="arrow-down" :size="15" />
+        <span>回到底部</span>
+      </button>
+    </div>
+
+    <footer class="composer-wrap">
+      <div class="composer-inner">
+        <div class="composer-box" :class="{ 'is-busy': loading }">
           <textarea
+            ref="textareaRef"
             v-model="input"
             rows="1"
-            placeholder="输入你的问题…"
-            @keydown.enter.exact.prevent="ask"
+            class="composer-input"
+            placeholder="输入问题，或询问已入库文档中的细节…"
+            @input="resizeTextarea"
+            @compositionstart="composing = true"
+            @compositionend="composing = false"
+            @keydown="onComposerKeydown"
           ></textarea>
 
           <button
             v-if="!loading"
             type="button"
-            class="send-btn"
+            class="composer-send"
             :disabled="!input.trim()"
+            aria-label="发送"
             title="发送（Enter）"
-            @click="ask"
+            @click="ask()"
           >
-            <el-icon><Promotion /></el-icon>
+            <AppIcon name="send" :size="16" />
           </button>
-          <button v-else type="button" class="stop-btn" title="停止生成" @click="stop">
-            <span class="stop-square"></span>
-            停止
+
+          <button
+            v-else
+            type="button"
+            class="composer-stop"
+            aria-label="停止生成"
+            title="停止生成"
+            @click="stop"
+          >
+            <AppIcon name="stop" :size="12" />
+            <span>停止</span>
           </button>
         </div>
-        <div class="input-hint">Enter 发送 · Shift + Enter 换行</div>
-      </footer>
-    </div>
+
+        <div class="composer-meta">
+          <div class="shortcut-hints">
+            <span class="hint-item"><kbd class="kbd">Enter</kbd> 发送</span>
+            <span class="hint-item">
+              <kbd class="kbd">Shift</kbd>
+              <kbd class="kbd">Enter</kbd>
+              换行
+            </span>
+          </div>
+          <span v-if="input.length > 0" class="char-count tnum">{{ input.length }} 字</span>
+        </div>
+      </div>
+    </footer>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch, nextTick } from 'vue'
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
-import hljs from 'highlight.js'
-import 'highlight.js/styles/github-dark.min.css'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
-import SideNav from '@/components/SideNav.vue'
-import type { ChatMessage, SseChunk } from '@/types/chat'
+import AppIcon from '@/components/AppIcon.vue'
+import ChatMessageItem from '@/components/ChatMessageItem.vue'
+import { useLayout } from '@/composables/useLayout'
+import { useStoreInfo } from '@/composables/useStoreInfo'
+import type { ChatMessage, RefItem, SseChunk, ToolStep } from '@/types/chat'
 
-// ---------- 状态 ----------
+defineOptions({ name: 'ChatView' })
+
+const STORAGE_KEY = 'chat_messages'
+
+const route = useRoute()
+const router = useRouter()
+const { openMobileNav } = useLayout()
+const { storeTotal, storeLoaded, fileEntries, fileCount, fetchStoreInfo } = useStoreInfo()
+
 const input = ref('')
 const messages = ref<ChatMessage[]>(loadMessages())
 const loading = ref(false)
+const confirmingId = ref('')
+const composing = ref(false)
+const stickToBottom = ref(true)
+const showScrollBtn = ref(false)
+
 const chatBox = ref<HTMLElement | null>(null)
+const textareaRef = ref<HTMLTextAreaElement | null>(null)
+
 let controller: AbortController | null = null
+let saveTimer: number | undefined
 
-// 空状态下的示例问题，点一下直接发送，顺便演示检索与工具
-const presets = [
-  'KITO 的企业使命是什么',
-  '三好是哪三好',
-  '公司靠什么立足',
-  '库里有哪些文档',
-]
+const headerMeta = computed(() => {
+  if (messages.value.length > 0) {
+    const turns = messages.value.filter((m) => m.role === 'user').length
+    return `${turns} 轮对话 · ${messages.value.length} 条消息`
+  }
+  if (storeLoaded.value) {
+    return fileCount.value > 0 ? `${fileCount.value} 份文档 · ${storeTotal.value} 段` : '知识库为空'
+  }
+  return '准备就绪'
+})
 
-// 从 localStorage 恢复历史，首次进来是空数组
+const presets = computed(() => {
+  const hasKito = fileEntries.value.some(([name]) => name.toUpperCase().includes('KITO'))
+  if (hasKito) {
+    return [
+      { text: 'KITO 的企业使命是什么', hint: '知识库检索' },
+      { text: '三好是哪三好', hint: '原文回溯' },
+      { text: '公司靠什么立足', hint: '文档问答' },
+      { text: '库里有哪些文档', hint: '工具调用' },
+    ]
+  }
+  const firstDoc = fileEntries.value[0]?.[0]
+  if (firstDoc) {
+    return [
+      { text: `概括《${firstDoc}》的主要内容`, hint: '知识库检索' },
+      { text: `《${firstDoc}》里提到了哪些关键要点`, hint: '原文回溯' },
+      { text: '库里有哪些文档', hint: '文档统计' },
+      { text: '计算 (1280 + 360) * 1.15', hint: '算术工具' },
+    ]
+  }
+  return [
+    { text: '库里有哪些文档', hint: '查看索引' },
+    { text: '现在服务器时间是多少', hint: 'MCP 工具' },
+    { text: '计算 (1280 + 360) * 1.15', hint: '算术工具' },
+    { text: '统计这段文字的字数和行数：知识库检索让回答有据可查', hint: 'MCP 工具' },
+  ]
+})
+
+function genId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+}
+
 function loadMessages(): ChatMessage[] {
-  const saved = localStorage.getItem('chat_messages')
-  return saved ? (JSON.parse(saved) as ChatMessage[]) : []
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY)
+    if (!saved) return []
+    const parsed = JSON.parse(saved)
+    if (!Array.isArray(parsed)) return []
+
+    const list: ChatMessage[] = []
+    for (const raw of parsed) {
+      if (!raw || (raw.role !== 'user' && raw.role !== 'assistant')) continue
+      const msg: ChatMessage = {
+        id: typeof raw.id === 'string' ? raw.id : genId(),
+        role: raw.role,
+        content: typeof raw.content === 'string' ? raw.content : '',
+        thinking: typeof raw.thinking === 'string' ? raw.thinking : undefined,
+        steps: Array.isArray(raw.steps) ? raw.steps : undefined,
+        references: Array.isArray(raw.references) ? raw.references : undefined,
+        isError: Boolean(raw.isError),
+        stopped: Boolean(raw.stopped),
+      }
+      for (const step of msg.steps ?? []) {
+        if (step.status === 'waiting' || step.status === 'running') {
+          step.status = 'cancelled'
+        }
+      }
+      list.push(msg)
+    }
+    return list
+  } catch {
+    localStorage.removeItem(STORAGE_KEY)
+    return []
+  }
 }
 
-// Markdown 渲染 + XSS 过滤
-function renderMarkdown(text: string): string {
-  if (!text) return ''
-  const html = marked.parse(text) as string
-  return DOMPurify.sanitize(html, { ADD_ATTR: ['target'] })
+function persistMessages(immediate = false) {
+  if (saveTimer !== undefined) {
+    clearTimeout(saveTimer)
+    saveTimer = undefined
+  }
+  const write = () => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(messages.value))
+    } catch {
+      // Ignore quota errors gracefully
+    }
+  }
+  if (immediate) {
+    write()
+  } else {
+    saveTimer = window.setTimeout(write, 350)
+  }
 }
 
-// 把工具参数压成一行显示：优先 query，其次 expression，其他直接 JSON
-function toolArgText(args?: Record<string, unknown>): string {
-  if (!args) return ''
-  if ('query' in args) return String(args.query)
-  if ('expression' in args) return String(args.expression)
-  return JSON.stringify(args)
+function resizeTextarea() {
+  const el = textareaRef.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(el.scrollHeight, 180)}px`
 }
 
-// 毫秒转秒：7745 → "7.7s"；没有耗时返回空串
-function formatMs(ms?: number): string {
-  if (ms === undefined) return ''
-  return (ms / 1000).toFixed(1) + 's'
+function onChatScroll() {
+  const el = chatBox.value
+  if (!el) return
+  const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+  const nearBottom = distanceFromBottom < 72
+  stickToBottom.value = nearBottom
+  showScrollBtn.value = distanceFromBottom > 180
 }
 
-// 点示例问题：填入输入框并直接发送
+function scrollToBottom(smooth = false) {
+  const el = chatBox.value
+  if (!el) return
+  stickToBottom.value = true
+  showScrollBtn.value = false
+  if (smooth) {
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  } else {
+    el.scrollTop = el.scrollHeight
+  }
+}
+
+function onComposerKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Enter' || e.shiftKey) return
+  // Never submit while Chinese/Japanese/Korean IME is composing
+  if (e.isComposing || composing.value || e.keyCode === 229) return
+  e.preventDefault()
+  ask()
+}
+
+function fillPrompt(text: string) {
+  input.value = text
+  nextTick(() => {
+    resizeTextarea()
+    textareaRef.value?.focus()
+  })
+}
+
 function askPreset(text: string) {
   if (loading.value) return
   input.value = text
   ask()
 }
 
-// 发送并接收流式回答
-async function ask() {
-  if (!input.value.trim() || loading.value) return
+// Merge multi-round references without losing earlier retrieval rounds
+function mergeReferences(existing: RefItem[], incoming: RefItem[]): RefItem[] {
+  const seen = new Set(
+    existing.map((r) => `${r.meta?.filename ?? ''}:${r.meta?.chunk ?? -1}:${r.text.slice(0, 48)}`),
+  )
+  const merged = [...existing]
+  for (const item of incoming) {
+    const key = `${item.meta?.filename ?? ''}:${item.meta?.chunk ?? -1}:${item.text.slice(0, 48)}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      merged.push(item)
+    }
+  }
+  return merged
+}
 
-  const text = input.value
-  input.value = ''
+// Sanitize outgoing messages so backend/LLM receives clean { role, content } pairs only
+function buildPayloadMessages(list: ChatMessage[]): Array<{ role: string; content: string }> {
+  return list
+    .filter((m) => !m.isError && m.content.trim().length > 0)
+    .map((m) => ({ role: m.role, content: m.content }))
+}
 
-  messages.value.push({ role: 'user', content: text })
-  messages.value.push({ role: 'assistant', content: '', thinking: '', references: [], steps: [] })
+async function confirmStep(step: ToolStep, approved: boolean) {
+  if (!step.confirmId || confirmingId.value) return
 
-  // 持有刚 push 的那条 AI 消息，后面直接改它（避开索引访问的类型问题）
+  const confirmId = step.confirmId
+  confirmingId.value = step.id
+  try {
+    const res = await fetch('/api/chat/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm_id: confirmId, approved }),
+    })
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
+
+    if (!res.ok || data.ok === false) {
+      if (step.status === 'waiting') step.status = 'cancelled'
+      ElMessage.warning(data.error || '该确认请求已超时或失效')
+      return
+    }
+    if (step.status === 'waiting') {
+      step.status = approved ? 'running' : 'cancelled'
+    }
+  } catch {
+    if (step.status === 'waiting') step.status = 'cancelled'
+    ElMessage.error('提交确认失败，请检查网络连接')
+  } finally {
+    confirmingId.value = ''
+    persistMessages()
+  }
+}
+
+async function ask(overridePrompt?: string) {
+  const text = (overridePrompt ?? input.value).trim()
+  if (!text || loading.value) return
+
+  if (overridePrompt === undefined) {
+    input.value = ''
+    await nextTick()
+    resizeTextarea()
+  }
+
+  messages.value.push({ id: genId(), role: 'user', content: text })
+  await streamAssistantReply()
+}
+
+async function regenerateLast() {
+  if (loading.value || messages.value.length < 2) return
+  const last = messages.value[messages.value.length - 1]
+  if (last?.role === 'assistant') {
+    messages.value.pop()
+  }
+  await streamAssistantReply()
+}
+
+async function streamAssistantReply() {
+  const payloadMessages = buildPayloadMessages(messages.value)
+  if (payloadMessages.length === 0) return
+
+  messages.value.push({
+    id: genId(),
+    role: 'assistant',
+    content: '',
+    thinking: '',
+    references: [],
+    steps: [],
+  })
+
   const reply = messages.value[messages.value.length - 1]!
-
   loading.value = true
+  stickToBottom.value = true
   controller = new AbortController()
+  let shouldRefreshStore = false
+
+  await nextTick()
+  scrollToBottom()
+  persistMessages(true)
 
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: messages.value.slice(0, -1) }),
+      body: JSON.stringify({ messages: payloadMessages }),
       signal: controller.signal,
     })
 
-    // res.body 的类型是 ReadableStream | null，先排掉 null
-    if (!res.body) throw new Error('响应没有 body')
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => ({}))) as { detail?: string; error?: string }
+      throw new Error(errData.detail || errData.error || `请求失败（HTTP ${res.status}）`)
+    }
+
+    if (!res.body) throw new Error('响应流为空')
 
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -232,51 +462,59 @@ async function ask() {
 
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split('\n')
-      buffer = lines.pop() ?? '' // pop 可能返回 undefined
+      buffer = lines.pop() ?? ''
 
       for (const line of lines) {
         if (!line.startsWith('data: ')) continue
-
         const data = line.slice(6).trim()
-        if (data === '[DONE]') continue
+        if (!data || data === '[DONE]') continue
 
         try {
           const json = JSON.parse(data) as SseChunk
 
-          // 后端推的错误
           if (json.error) {
-            reply.content = '❌ ' + json.error
+            reply.content = json.error
             reply.isError = true
             for (const s of reply.steps ?? []) {
               if (s.status === 'running') s.status = 'failed'
+              else if (s.status === 'waiting') s.status = 'cancelled'
             }
             continue
           }
 
-          // 引用来源
           if (json.type === 'references') {
-            reply.references = json.items ?? []
+            reply.references = mergeReferences(reply.references ?? [], json.items ?? [])
             continue
           }
 
           if (json.type === 'tool_call') {
             reply.steps = reply.steps ?? []
             reply.steps.push({
-              id: json.id ?? '',
+              id: json.id ?? genId(),
               name: json.name ?? '未知工具',
               args: json.args ?? {},
               status: 'running',
             })
-            const argText = toolArgText(json.args)
-            reply.thinking = (reply.thinking ?? '') + `\n[调用工具] ${json.name}(${argText})\n`
+            continue
+          }
+
+          if (json.type === 'tool_confirm') {
+            const step = reply.steps?.find((s) => s.id === json.tool_call_id)
+            if (step) {
+              step.status = 'waiting'
+              step.confirmId = json.id
+            }
             continue
           }
 
           if (json.type === 'tool_result') {
             const step = reply.steps?.find((s) => s.id === json.id)
             if (step) {
-              step.status = json.ok ? 'done' : 'failed'
+              step.status = json.cancelled ? 'cancelled' : json.ok ? 'done' : 'failed'
               step.ms = json.ms
+              if (step.name === 'delete_document' && json.ok && !json.cancelled) {
+                shouldRefreshStore = true
+              }
             }
             continue
           }
@@ -289,792 +527,442 @@ async function ask() {
             reply.content += delta.content
           }
         } catch {
-          // 半截 JSON，忽略这帧
+          // Ignore malformed partial JSON frame
         }
       }
+
+      if (stickToBottom.value) {
+        await nextTick()
+        scrollToBottom()
+      }
+      persistMessages()
     }
   } catch (err) {
-    // TS 里 catch 到的是 unknown，要断言才能取属性
     if ((err as Error).name === 'AbortError') {
-      reply.content += '\n\n[已停止]'
+      reply.stopped = true
+      if (!reply.content.trim()) {
+        reply.content = ''
+      }
     } else {
-      reply.content += '\n\n❌ ' + (err as Error).message
+      const errMsg = (err as Error).message || '网络异常，无法连接到后端服务'
+      if (!reply.content.trim()) {
+        reply.content = errMsg
+        reply.isError = true
+      } else {
+        reply.content += `\n\n> 请求中断：${errMsg}`
+      }
     }
   } finally {
     for (const s of reply.steps ?? []) {
       if (s.status === 'running') s.status = 'failed'
+      else if (s.status === 'waiting') s.status = 'cancelled'
     }
+    confirmingId.value = ''
     controller = null
     loading.value = false
+    persistMessages(true)
+    if (shouldRefreshStore) {
+      fetchStoreInfo()
+    }
   }
 }
 
-// 停止生成
 function stop() {
   controller?.abort()
 }
 
-// 清空对话
-function clearChat() {
+async function confirmClearChat() {
+  if (messages.value.length === 0) return
+
+  try {
+    await ElMessageBox.confirm('清空后将删除当前会话记录，是否继续？', '清空对话', {
+      confirmButtonText: '清空',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+
+  controller?.abort()
   messages.value = []
-  localStorage.removeItem('chat_messages')
+  localStorage.removeItem(STORAGE_KEY)
+  stickToBottom.value = true
+  showScrollBtn.value = false
 }
 
-// 消息变化时：滚到底部 + 存本地 + 代码高亮
+// Pick up prompt handed over from Knowledge page or SideNav document shortcut
 watch(
-  messages,
-  async () => {
-    await nextTick()
-
-    if (chatBox.value) {
-      chatBox.value.scrollTop = chatBox.value.scrollHeight
+  () => route.query.prompt,
+  (q) => {
+    if (typeof q === 'string' && q.trim()) {
+      fillPrompt(q.trim())
+      router.replace({ path: '/', query: {} })
     }
-
-    localStorage.setItem('chat_messages', JSON.stringify(messages.value))
-
-    chatBox.value?.querySelectorAll('pre code:not(.hljs)').forEach((el) => {
-      hljs.highlightElement(el as HTMLElement)
-    })
   },
-  { deep: true }, // 必须 deep，否则监听不到数组内部对象的变化
+  { immediate: true },
 )
+
+onMounted(async () => {
+  await nextTick()
+  if (messages.value.length > 0) {
+    scrollToBottom()
+  }
+  resizeTextarea()
+})
+
+onUnmounted(() => {
+  controller?.abort()
+  if (saveTimer !== undefined) clearTimeout(saveTimer)
+})
 </script>
 
-<style lang="scss">
-.chat-page {
-  width: 100%;
-  height: 100vh;
-  background:
-    radial-gradient(1100px 520px at 88% -12%, rgba(240, 179, 92, .07), transparent 62%),
-    radial-gradient(800px 480px at -8% 108%, rgba(240, 179, 92, .035), transparent 60%),
-    var(--bg);
+<style scoped lang="scss">
+.chat-view {
+  flex: 1;
+  min-height: 0;
   display: flex;
-  overflow: hidden;
+  flex-direction: column;
+  background: var(--bg);
 }
 
-.chat-main {
+.chat-body {
   flex: 1;
-  min-width: 0;
+  min-height: 0;
+  position: relative;
   display: flex;
   flex-direction: column;
 }
 
-/* ---------- 消息滚动区 ---------- */
-.chat {
+.chat-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 30px 28px 14px;
+  padding: 28px 24px 20px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  scroll-behavior: smooth;
-
-  /* 所有子项统一收进 860px 的内容栏，宽屏下不再拉得很散 */
-  > * {
-    width: 100%;
-    max-width: 860px;
-    margin-left: auto;
-    margin-right: auto;
-  }
-
-  &::-webkit-scrollbar {
-    width: 8px;
-  }
-
-  &::-webkit-scrollbar-thumb {
-    background: var(--line-2);
-    border: 2px solid var(--bg);
-    border-radius: 4px;
-  }
-
-  &::-webkit-scrollbar-track {
-    background: transparent;
-  }
 }
 
-/* ---------- 空状态 ---------- */
-.empty {
+/* ---------- Empty state ---------- */
+.empty-state {
+  width: 100%;
+  max-width: 680px;
   margin: auto;
-  padding: 36px 0;
-  max-width: 620px;
-  text-align: center;
-}
-
-.empty-mark {
-  width: 56px;
-  height: 56px;
-  margin: 0 auto 20px;
+  padding: 24px 0 32px;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--accent-line);
-  border-radius: 16px;
-  background: var(--accent-dim);
-  color: var(--accent);
-  font-size: 22px;
-  box-shadow: 0 0 42px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, .06);
+  flex-direction: column;
+  gap: 24px;
 }
 
-.empty-eyebrow {
-  margin-bottom: 10px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: .18em;
-  color: var(--accent);
-  opacity: .75;
+.empty-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .empty-title {
-  margin-bottom: 10px;
-  font-size: 22px;
-  font-weight: 600;
-  letter-spacing: .01em;
-  color: var(--text);
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text-primary);
 }
 
-.empty-sub {
-  margin-bottom: 26px;
-  font-size: 13px;
-  color: var(--text-2);
+.empty-desc {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 
-.suggest-list {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-  margin-bottom: 24px;
-}
-
-.suggest-chip {
-  padding: 8px 14px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--text-2);
-  font-family: inherit;
-  font-size: 12.5px;
-  cursor: pointer;
-  transition: border-color .18s, color .18s, background .18s, transform .18s;
-
-  &:hover {
-    border-color: var(--accent-line);
-    background: var(--accent-dim);
-    color: var(--accent-2);
-    transform: translateY(-1px);
-  }
-}
-
-.empty-tip {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: .04em;
-  color: var(--text-3);
-}
-
-/* ---------- 消息行 ---------- */
-.row {
-  display: flex;
-  animation: rise .32s cubic-bezier(.2, .8, .3, 1) both;
-
-  &.user {
-    justify-content: flex-end;
-  }
-
-  &.ai {
-    justify-content: flex-start;
-    align-items: flex-start;
-    gap: 10px;
-  }
-}
-
-@keyframes rise {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-.ai-avatar {
-  flex-shrink: 0;
-  width: 28px;
-  height: 28px;
-  margin-top: 3px;
+.corpus-strip {
   display: flex;
   align-items: center;
-  justify-content: center;
-  border: 1px solid var(--accent-line);
-  border-radius: 9px;
-  background: var(--accent-dim);
-  color: var(--accent);
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
   font-size: 13px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05);
+  color: var(--text-secondary);
 }
 
-.bubble {
-  max-width: 78%;
-  padding: 12px 16px;
-  border-radius: 16px;
+.corpus-strip-icon {
+  color: var(--accent);
+}
+
+.strip-link {
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--accent-text);
+  text-decoration: none;
+
+  &:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+}
+
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.preset-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
+
+  &:hover {
+    background: var(--surface-raised);
+    border-color: var(--border-strong);
+
+    .preset-arrow {
+      color: var(--accent);
+    }
+  }
+
+  &:active {
+    transform: scale(0.99);
+  }
+}
+
+.preset-idx {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+
+.preset-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.preset-text {
   font-size: 14px;
-  line-height: 1.78;
-  white-space: pre-wrap;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--text-primary);
   word-break: break-word;
 }
 
-.user-bubble {
-  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
-  color: #1b1205;
-  font-weight: 500;
-  border-bottom-right-radius: 5px;
-  box-shadow: 0 6px 22px -10px rgba(240, 179, 92, .55);
-}
-
-.ai-bubble {
-  max-width: calc(78% - 38px);
-  background: linear-gradient(180deg, #18181c 0%, #141418 100%);
-  border: 1px solid var(--line);
-  color: var(--text);
-  border-top-left-radius: 5px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .025);
-}
-
-.bubble-error {
-  background: rgba(242, 115, 95, .07);
-  border-color: rgba(242, 115, 95, .3);
-  color: var(--danger);
-}
-
-.thinking-hint {
-  font-family: var(--font-mono);
+.preset-tag {
   font-size: 12px;
-  color: var(--text-3);
-  animation: breathe 1.6s ease-in-out infinite;
+  color: var(--text-muted);
 }
 
-@keyframes breathe {
-
-  0%,
-  100% {
-    opacity: .45;
-  }
-
-  50% {
-    opacity: 1;
-  }
+.preset-arrow {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  margin-top: 2px;
+  transition: color var(--dur-fast) var(--ease);
 }
 
-/* ---------- 执行过程 ---------- */
-.thinking-box {
-  background: transparent;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 10px 14px;
-  font-size: 12.5px;
-  color: var(--text-2);
-  transition: border-color .18s;
-
-  &:hover {
-    border-color: var(--line-2);
-  }
-
-  summary {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    letter-spacing: .1em;
-    color: var(--text-3);
-    user-select: none;
-    list-style: none;
-
-    &::-webkit-details-marker {
-      display: none;
-    }
-
-    &::before {
-      content: '▸';
-      font-size: 10px;
-    }
-  }
-
-  &[open] summary::before {
-    content: '▾';
-  }
-}
-
-.thinking-body {
-  margin-top: 9px;
-  padding-top: 9px;
-  border-top: 1px solid var(--line);
-  line-height: 1.85;
-  white-space: pre-wrap;
-  color: var(--text-2);
-}
-
-.tool-steps {
-  margin-top: 9px;
-  padding-top: 9px;
-  border-top: 1px solid var(--line);
+/* ---------- Message list ---------- */
+.msg-list {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 24px;
+  width: 100%;
+  padding-bottom: 12px;
 }
 
-.tool-step {
-  display: flex;
+/* ---------- Scroll-to-bottom button ---------- */
+.scroll-bottom-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  display: inline-flex;
   align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+
+  &:hover {
+    background: var(--surface-hover);
+    border-color: rgba(238, 236, 230, 0.22);
+  }
+}
+
+/* ---------- Composer ---------- */
+.composer-wrap {
+  flex-shrink: 0;
+  padding: 12px 24px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.composer-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  min-width: 0;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-2);
 }
 
-.tool-dot {
-  flex-shrink: 0;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--text-3);
-}
-
-.tool-step.is-running .tool-dot {
-  background: var(--accent);
-  animation: toolPulse 1s ease-in-out infinite;
-}
-
-.tool-step.is-done .tool-dot {
-  background: #5bc98c;
-}
-
-.tool-step.is-failed .tool-dot {
-  background: var(--danger);
-}
-
-@keyframes toolPulse {
-
-  0%,
-  100% {
-    opacity: .35;
-  }
-
-  50% {
-    opacity: 1;
-  }
-}
-
-.tool-name {
-  flex-shrink: 0;
-  color: var(--text);
-}
-
-.tool-args {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-3);
-}
-
-.tool-state {
-  flex-shrink: 0;
-  margin-left: auto;
-  color: var(--text-3);
-}
-
-.tool-step.is-done .tool-state {
-  color: #5bc98c;
-}
-
-.tool-step.is-failed .tool-state {
-  color: var(--danger);
-}
-
-/* ---------- 打字光标 ---------- */
-.cursor {
-  display: inline-block;
-  width: 7px;
-  height: 15px;
-  margin-left: 3px;
-  border-radius: 1px;
-  background: var(--accent);
-  vertical-align: -2px;
-  animation: blink 1s steps(2) infinite;
-}
-
-@keyframes blink {
-
-  0%,
-  50% {
-    opacity: 1;
-  }
-
-  51%,
-  100% {
-    opacity: 0;
-  }
-}
-
-/* ---------- 输入区 ---------- */
-.input-bar {
-  flex-shrink: 0;
-  padding: 10px 28px 16px;
-}
-
-.composer {
+.composer-box {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  max-width: 860px;
-  margin: 0 auto;
-  padding: 8px 8px 8px 18px;
+  padding: 8px 8px 8px 16px;
+  border-radius: var(--radius-lg);
   background: var(--surface);
-  border: 1px solid var(--line-2);
-  border-radius: 18px;
-  box-shadow: 0 10px 30px -18px rgba(0, 0, 0, .9), inset 0 1px 0 rgba(255, 255, 255, .03);
-  transition: border-color .18s, box-shadow .18s;
+  border: 1px solid var(--border-strong);
+  transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
 
   &:focus-within {
-    border-color: var(--accent-line);
-    box-shadow: 0 0 0 3px var(--accent-dim), 0 10px 30px -18px rgba(0, 0, 0, .9);
+    border-color: var(--border-focus);
   }
 }
 
-.composer textarea {
+.composer-input {
   flex: 1;
   min-width: 0;
   min-height: 24px;
-  max-height: 160px;
-  padding: 8px 0;
+  max-height: 180px;
+  padding: 6px 0;
   border: none;
-  outline: none;
   background: transparent;
-  color: var(--text);
+  color: var(--text-primary);
   font-family: inherit;
   font-size: 14px;
   line-height: 1.6;
   resize: none;
+  overflow-y: auto;
 
   &::placeholder {
-    color: var(--text-3);
+    color: var(--text-muted);
+  }
+
+  &:focus-visible {
+    outline: none;
   }
 }
 
-.send-btn,
-.stop-btn {
+.composer-send,
+.composer-stop {
   flex-shrink: 0;
   height: 36px;
-  border: none;
+  border-radius: var(--radius-md);
   cursor: pointer;
   font-family: inherit;
-  transition: transform .15s, box-shadow .15s, opacity .15s, background .15s;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease),
+    opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+
+  &:active:not(:disabled) {
+    transform: scale(0.97);
+  }
 }
 
-.send-btn {
+.composer-send {
   width: 36px;
-  padding: 0;
-  border-radius: 50%;
-  display: flex;
+  border: none;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  color: #1b1205;
-  font-size: 16px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
 
   &:hover:not(:disabled) {
-    transform: translateY(-1px);
-    box-shadow: 0 6px 18px -6px rgba(240, 179, 92, .65);
+    background: var(--accent-hover);
   }
 
   &:disabled {
-    opacity: .3;
+    background: var(--surface-raised);
+    color: var(--text-muted);
+    box-shadow: none;
     cursor: not-allowed;
   }
 }
 
-.stop-btn {
+.composer-stop {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 0 14px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: 12.5px;
-
-  &:hover {
-    background: var(--surface-3);
-  }
-}
-
-.stop-square {
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  background: var(--danger);
-}
-
-.input-hint {
-  max-width: 860px;
-  margin: 9px auto 0;
-  padding: 0 6px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: .03em;
-  color: var(--text-3);
-}
-
-/* ---------- 参考来源 ---------- */
-.refs-box {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 12px 15px;
-  font-size: 12.5px;
-  color: var(--text-2);
-
-  summary {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    letter-spacing: .1em;
-    color: var(--accent);
-    opacity: .9;
-    user-select: none;
-    list-style: none;
-
-    &::-webkit-details-marker {
-      display: none;
-    }
-
-    &::before {
-      content: '▸';
-      font-size: 10px;
-    }
-  }
-
-  &[open] summary::before {
-    content: '▾';
-  }
-}
-
-.refs-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.ref-item {
-  display: flex;
-  gap: 12px;
-  padding: 11px 13px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  transition: border-color .18s, background .18s;
-
-  &:hover {
-    border-color: var(--line-2);
-    background: var(--surface-3);
-  }
-}
-
-.ref-idx {
-  flex-shrink: 0;
-  padding-top: 2px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: .04em;
-  color: var(--accent);
-  opacity: .75;
-}
-
-.ref-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
   gap: 6px;
+  padding: 0 12px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-subtle);
+  color: var(--danger);
+  font-size: 13px;
+
+  &:hover {
+    background: rgba(229, 100, 88, 0.2);
+  }
 }
 
-.ref-src {
+.composer-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 4px;
+}
+
+.shortcut-hints {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hint-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.char-count {
   font-family: var(--font-mono);
   font-size: 11px;
+  color: var(--text-muted);
 }
 
-.ref-file {
-  color: var(--accent-2);
-  font-weight: 500;
-}
-
-.ref-loc {
-  color: var(--text-3);
-}
-
-.ref-score {
-  margin-left: auto;
-  padding: 1px 7px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  background: var(--bg);
-  color: var(--text-2);
-  font-size: 10px;
-}
-
-.ref-text {
-  min-width: 0;
-  max-height: 110px;
-  overflow-y: auto;
-  color: var(--text-2);
-  line-height: 1.72;
-  white-space: pre-wrap;
-}
-
-/* ---------- Markdown ---------- */
-.md-body {
-  white-space: normal;
-
-  :first-child {
-    margin-top: 0;
-  }
-
-  :last-child {
-    margin-bottom: 0;
-  }
-
-  p {
-    margin: 0 0 10px;
-  }
-
-  h1,
-  h2,
-  h3 {
-    margin: 18px 0 9px;
-    font-weight: 600;
-    line-height: 1.4;
-    color: var(--text);
-  }
-
-  h1 {
-    font-size: 18px;
-  }
-
-  h2 {
-    font-size: 16px;
-  }
-
-  h3 {
-    font-size: 14.5px;
-  }
-
-  ul,
-  ol {
-    margin: 0 0 10px;
-    padding-left: 20px;
-  }
-
-  li {
-    margin: 5px 0;
-  }
-
-  code {
-    padding: 1px 6px;
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    background: var(--surface-3);
-    color: var(--accent-2);
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-  }
-
-  pre {
-    margin: 0 0 12px;
-    padding: 13px 15px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    background: var(--bg);
-    overflow-x: auto;
-
-    code {
-      padding: 0;
-      border: none;
-      background: none;
-      color: var(--text);
-      font-size: 12.5px;
-      line-height: 1.7;
-    }
-  }
-
-  blockquote {
-    margin: 0 0 10px;
-    padding-left: 13px;
-    border-left: 2px solid var(--line-2);
-    color: var(--text-2);
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 0 0 12px;
-    font-size: 13px;
-  }
-
-  th,
-  td {
-    padding: 7px 11px;
-    border: 1px solid var(--line);
-    text-align: left;
-  }
-
-  th {
-    background: var(--surface-3);
-    font-weight: 600;
-    color: var(--text);
-  }
-
-  a {
-    color: var(--accent);
-    text-decoration: none;
-    border-bottom: 1px solid var(--accent-line);
-
-    &:hover {
-      border-bottom-color: var(--accent);
-    }
-  }
-}
-
-/* ---------- 窄屏 ---------- */
 @media (max-width: 720px) {
-  .chat {
-    padding: 22px 16px 10px;
+  .chat-scroll {
+    padding: 20px 16px 16px;
   }
 
-  .input-bar {
+  .composer-wrap {
     padding: 10px 16px 14px;
   }
 
-  .bubble {
-    max-width: 88%;
+  .empty-title {
+    font-size: 24px;
   }
 
-  .ai-bubble {
-    max-width: calc(88% - 38px);
+  .preset-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .shortcut-hints {
+    gap: 12px;
   }
 }
 </style>
