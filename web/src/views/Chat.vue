@@ -74,19 +74,37 @@
 
         <!-- Message stream -->
         <div v-else class="msg-list">
-          <ChatMessageItem
-            v-for="(msg, i) in messages"
-            :key="msg.id ?? i"
-            :message="msg"
-            :is-streaming="loading && i === messages.length - 1"
-            :is-latest="i === messages.length - 1"
-            :confirming-id="confirmingId"
-            :can-regenerate="msg.role === 'assistant' && i === messages.length - 1"
-            :disabled="loading"
-            @confirm="confirmStep"
-            @regenerate="regenerateLast"
-            @edit-prompt="fillPrompt"
-          />
+          <template v-for="(msg, i) in messages" :key="msg.id ?? i">
+            <div v-if="i === summaryBoundaryIndex" class="indent-row">
+              <div class="context-note">
+                <button type="button" class="context-note-head" @click="showSummary = !showSummary">
+                  <AppIcon name="layers" :size="13" />
+                  <span>以上 {{ summaryCount }} 条历史对话已压缩为摘要</span>
+                  <span class="context-note-meta tnum">{{ summary.length }} 字 · {{ showSummary ? '收起' : '查看' }}</span>
+                </button>
+                <p v-if="showSummary" class="context-note-body">{{ summary }}</p>
+              </div>
+            </div>
+
+            <ChatMessageItem
+              :message="msg"
+              :is-streaming="loading && i === messages.length - 1"
+              :is-latest="i === messages.length - 1"
+              :confirming-id="confirmingId"
+              :can-regenerate="msg.role === 'assistant' && i === messages.length - 1"
+              :disabled="loading"
+              @confirm="confirmStep"
+              @regenerate="regenerateLast"
+              @edit-prompt="fillPrompt"
+            />
+          </template>
+
+          <div v-if="compressing" class="indent-row">
+            <div class="compress-pending">
+              <span class="compress-dot"></span>
+              <span>正在压缩上下文…</span>
+            </div>
+          </div>
         </div>
       </main>
 
@@ -173,6 +191,8 @@ import type { ChatMessage, RefItem, SseChunk, ToolStep } from '@/types/chat'
 defineOptions({ name: 'ChatView' })
 
 const STORAGE_KEY = 'chat_messages'
+const SUMMARY_KEY = 'chat_summary'              // 本地保存：历史摘要文本
+const SUMMARY_COUNT_KEY = 'chat_summary_count'  // 本地保存：已摘要的前缀条数
 
 const route = useRoute()
 const router = useRouter()
@@ -180,8 +200,25 @@ const { openMobileNav } = useLayout()
 const { storeTotal, storeLoaded, fileEntries, fileCount, fetchStoreInfo } = useStoreInfo()
 
 const input = ref('')
+const summary = ref(localStorage.getItem(SUMMARY_KEY) ?? '')                     // 当前摘要，刷新页面后恢复
+const summaryCount = ref(Number(localStorage.getItem(SUMMARY_COUNT_KEY) ?? 0))   // 已摘要到第几条，默认 0
+const showSummary = ref(false)                                                   // 是否展开查看摘要正文
+
+// 压缩分界：第一条"未被压缩"的展示消息下标；提示条就插在它上面
+const summaryBoundaryIndex = computed(() => {
+  if (summaryCount.value <= 0) return -1                                         // 还没压缩过，不显示
+  let seen = 0                                                                   // 已数过的"会发给后端的消息"条数
+  for (let i = 0; i < messages.value.length; i++) {                              // 从头遍历展示列表
+    const m = messages.value[i]!
+    if (m.isError || !m.content.trim()) continue                                 // 和 buildPayloadMessages 过滤规则一致
+    if (seen === summaryCount.value) return i                                    // 正好数到 summaryCount 条 → 分界
+    seen++
+  }
+  return -1                                                                      // 没找到（理论上不会）→ 不显示
+})
 const messages = ref<ChatMessage[]>(loadMessages())
 const loading = ref(false)
+const compressing = ref(false)      // 是否正在等待后端压缩历史上下文
 const confirmingId = ref('')
 const composing = ref(false)
 const stickToBottom = ref(true)
@@ -361,6 +398,18 @@ function buildPayloadMessages(list: ChatMessage[]): Array<{ role: string; conten
     .map((m) => ({ role: m.role, content: m.content }))
 }
 
+// 与后端 config.MAX_HISTORY 保持一致：超过这个条数才会触发历史摘要
+const HISTORY_WINDOW = 10
+
+// 预判后端的切点 cut：超过窗口时从 len-W 开始往右找第一条 user
+function estimateCut(payload: Array<{ role: string; content: string }>): number {
+  if (payload.length <= HISTORY_WINDOW) return 0
+  let cut = payload.length - HISTORY_WINDOW
+  while (cut < payload.length && payload[cut]!.role !== 'user') cut += 1
+  if (cut >= payload.length) cut = payload.length - 1
+  return cut
+}
+
 async function confirmStep(step: ToolStep, approved: boolean) {
   if (!step.confirmId || confirmingId.value) return
 
@@ -401,8 +450,18 @@ async function ask(overridePrompt?: string) {
     resizeTextarea()
   }
 
-  messages.value.push({ id: genId(), role: 'user', content: text })
-  await streamAssistantReply()
+  const userMsg: ChatMessage = { id: genId(), role: 'user', content: text }
+
+  // 预判这一问是否会让后端压缩旧历史；会压缩就延迟显示问题气泡
+  const nextPayload = buildPayloadMessages([...messages.value, userMsg])
+  const willCompress = estimateCut(nextPayload) > summaryCount.value
+
+  if (willCompress) {
+    await streamAssistantReply(userMsg)      // 先显示“正在压缩上下文…”，压缩完成后才放出问题
+  } else {
+    messages.value.push(userMsg)             // 普通场景仍是先显示问题
+    await streamAssistantReply()
+  }
 }
 
 async function regenerateLast() {
@@ -414,20 +473,39 @@ async function regenerateLast() {
   await streamAssistantReply()
 }
 
-async function streamAssistantReply() {
-  const payloadMessages = buildPayloadMessages(messages.value)
+async function streamAssistantReply(pendingUser?: ChatMessage) {
+  // 压缩状态下把待发送的用户问题也算进去，这样预判和发送的 payload 一致
+  const payloadMessages = buildPayloadMessages(
+    pendingUser ? [...messages.value, pendingUser] : messages.value,
+  )
   if (payloadMessages.length === 0) return
 
-  messages.value.push({
-    id: genId(),
-    role: 'assistant',
-    content: '',
-    thinking: '',
-    references: [],
-    steps: [],
-  })
+  let reply: ChatMessage | null = null           // 助手占位：压缩模式下要等摘要完成才创建
+  const getReply = (): ChatMessage | null => reply   // 通过函数读取，避免 TS 把 reply 窄化成 null
 
-  const reply = messages.value[messages.value.length - 1]!
+  // 创建助手占位；压缩模式下同时才把用户问题气泡放出来
+  function ensureReply(): ChatMessage {
+    if (reply) return reply
+    if (pendingUser) messages.value.push(pendingUser)
+    messages.value.push({
+      id: genId(),
+      role: 'assistant',
+      content: '',
+      thinking: '',
+      references: [],
+      steps: [],
+    })
+    reply = messages.value[messages.value.length - 1]!
+    compressing.value = false
+    return reply
+  }
+
+  if (pendingUser) {
+    compressing.value = true                     // 先显示“正在压缩上下文…”
+  } else {
+    ensureReply()                                // 普通场景立刻放占位气泡（旧行为）
+  }
+
   loading.value = true
   stickToBottom.value = true
   controller = new AbortController()
@@ -441,7 +519,11 @@ async function streamAssistantReply() {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: payloadMessages }),
+      body: JSON.stringify({
+        messages: payloadMessages,        // 完整历史，后端自己切窗口
+        summary: summary.value,           // 上次摘要
+        summary_count: summaryCount.value // 上次摘要到了第几条
+      }),
       signal: controller.signal,
     })
 
@@ -472,10 +554,21 @@ async function streamAssistantReply() {
         try {
           const json = JSON.parse(data) as SseChunk
 
+          if (json.type === 'summary') {                   // 后端压缩完成：先更新摘要
+            summary.value = json.text ?? ''                // 新摘要正文
+            summaryCount.value = json.count ?? 0           // 已摘要到的条数
+            localStorage.setItem(SUMMARY_KEY, summary.value)             // 写本地，刷新后还在
+            localStorage.setItem(SUMMARY_COUNT_KEY, String(summaryCount.value))
+            ensureReply()                                  // 压缩完成 → 这时才放出用户问题与占位气泡
+            continue                                       // 这一帧不改气泡，继续读下一帧
+          }
+
+          const r = ensureReply()                          // 其余所有帧都保证占位已存在
+
           if (json.error) {
-            reply.content = json.error
-            reply.isError = true
-            for (const s of reply.steps ?? []) {
+            r.content = json.error
+            r.isError = true
+            for (const s of r.steps ?? []) {
               if (s.status === 'running') s.status = 'failed'
               else if (s.status === 'waiting') s.status = 'cancelled'
             }
@@ -483,13 +576,13 @@ async function streamAssistantReply() {
           }
 
           if (json.type === 'references') {
-            reply.references = mergeReferences(reply.references ?? [], json.items ?? [])
+            r.references = mergeReferences(r.references ?? [], json.items ?? [])
             continue
           }
 
           if (json.type === 'tool_call') {
-            reply.steps = reply.steps ?? []
-            reply.steps.push({
+            r.steps = r.steps ?? []
+            r.steps.push({
               id: json.id ?? genId(),
               name: json.name ?? '未知工具',
               args: json.args ?? {},
@@ -499,7 +592,7 @@ async function streamAssistantReply() {
           }
 
           if (json.type === 'tool_confirm') {
-            const step = reply.steps?.find((s) => s.id === json.tool_call_id)
+            const step = r.steps?.find((s) => s.id === json.tool_call_id)
             if (step) {
               step.status = 'waiting'
               step.confirmId = json.id
@@ -508,7 +601,7 @@ async function streamAssistantReply() {
           }
 
           if (json.type === 'tool_result') {
-            const step = reply.steps?.find((s) => s.id === json.id)
+            const step = r.steps?.find((s) => s.id === json.id)
             if (step) {
               step.status = json.cancelled ? 'cancelled' : json.ok ? 'done' : 'failed'
               step.ms = json.ms
@@ -521,10 +614,10 @@ async function streamAssistantReply() {
 
           const delta = json.choices?.[0]?.delta
           if (delta?.reasoning_content) {
-            reply.thinking = (reply.thinking ?? '') + delta.reasoning_content
+            r.thinking = (r.thinking ?? '') + delta.reasoning_content
           }
           if (delta?.content) {
-            reply.content += delta.content
+            r.content += delta.content
           }
         } catch {
           // Ignore malformed partial JSON frame
@@ -537,25 +630,39 @@ async function streamAssistantReply() {
       }
       persistMessages()
     }
+
+    if (!getReply()) ensureReply()               // 流结束却没有任何帧：至少把问题和占位补上
   } catch (err) {
+    const cur = getReply()
     if ((err as Error).name === 'AbortError') {
-      reply.stopped = true
-      if (!reply.content.trim()) {
-        reply.content = ''
+      if (cur) {
+        cur.stopped = true
+        if (!cur.content.trim()) {
+          cur.content = ''
+        }
+      } else if (pendingUser && messages.value.length > 0) {
+        // 压缩期间用户点了停止：问题还没显示过，补回列表，避免输入丢失
+        const r = ensureReply()
+        r.stopped = true
       }
     } else {
+      const r = ensureReply()
       const errMsg = (err as Error).message || '网络异常，无法连接到后端服务'
-      if (!reply.content.trim()) {
-        reply.content = errMsg
-        reply.isError = true
+      if (!r.content.trim()) {
+        r.content = errMsg
+        r.isError = true
       } else {
-        reply.content += `\n\n> 请求中断：${errMsg}`
+        r.content += `\n\n> 请求中断：${errMsg}`
       }
     }
   } finally {
-    for (const s of reply.steps ?? []) {
-      if (s.status === 'running') s.status = 'failed'
-      else if (s.status === 'waiting') s.status = 'cancelled'
+    compressing.value = false
+    const cur = getReply()
+    if (cur) {
+      for (const s of cur.steps ?? []) {
+        if (s.status === 'running') s.status = 'failed'
+        else if (s.status === 'waiting') s.status = 'cancelled'
+      }
     }
     confirmingId.value = ''
     controller = null
@@ -586,7 +693,11 @@ async function confirmClearChat() {
 
   controller?.abort()
   messages.value = []
+  summary.value = ''                               // 清空摘要文本
+  summaryCount.value = 0                           // 计数归零
   localStorage.removeItem(STORAGE_KEY)
+  localStorage.removeItem(SUMMARY_KEY)             // 清掉摘要存储
+  localStorage.removeItem(SUMMARY_COUNT_KEY)       // 清掉计数存储
   stickToBottom.value = true
   showScrollBtn.value = false
 }
@@ -618,6 +729,78 @@ onUnmounted(() => {
 </script>
 
 <style scoped lang="scss">
+.indent-row {
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+  padding-left: 40px; /* 28px 头像 + 12px 间距：与 AI 气泡左边缘对齐 */
+  box-sizing: border-box;
+}
+
+.compress-pending {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.compress-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: compressPulse 1s ease-in-out infinite;
+}
+
+@keyframes compressPulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
+
+.context-note {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.context-note-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.context-note-meta {
+  margin-left: auto;
+  color: var(--text-muted);
+}
+
+.context-note-body {
+  margin: 0;
+  padding: 0 12px 11px;
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .chat-view {
   flex: 1;
   min-height: 0;

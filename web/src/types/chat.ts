@@ -39,7 +39,7 @@ export interface ChatMessage {
 // SSE 流里每一帧的 JSON 结构
 export interface SseChunk {
   error?: string
-  type?: 'references' | 'tool_call' | 'tool_result' | 'tool_confirm'
+  type?: 'references' | 'tool_call' | 'tool_result' | 'tool_confirm' | 'summary'
   items?: RefItem[]
   id?: string
   tool_call_id?: string
@@ -49,6 +49,8 @@ export interface SseChunk {
   ok?: boolean
   cancelled?: boolean
   ms?: number
+  text?: string        // summary 帧：摘要正文
+  count?: number       // summary 帧：已摘要的前缀条数
   choices?: Array<{
     delta?: {
       content?: string

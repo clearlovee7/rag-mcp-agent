@@ -6,6 +6,7 @@ import uuid                                   # ★ 生成确认编号 confirm_i
 
 from contextlib import AsyncExitStack         # 托管异步资源，类似 async with，但不用缩进整段代码
 
+from chromadb.db import system
 from mcp import Client
 
 from services.mcp_client import server_params,list_openai_tools,maks_mcp_fn
@@ -18,7 +19,7 @@ import config
 from agent.tools import IMPL,TOOLS,DANGEROUS_TOOLS
 # from rag.store import search
 from rag.retrieve import retrieve
-from services.llm import stream_chat
+from services.llm import stream_chat,summarize_history
 
 router = APIRouter()
 
@@ -30,6 +31,8 @@ class ConfirmReq(BaseModel):
 
 class ChatReq(BaseModel):
     messages: list[dict]
+    summary: str = ""
+    summary_count: int = 0
 
 
 def sse(obj: dict) -> str:
@@ -50,9 +53,37 @@ async def chat(req: ChatReq):
 
             all_tools = TOOLS + mcp_tools
 
+
+            history = req.messages
+
+            if len(history) > config.MAX_HISTORY:
+                cut = len(history) - config.MAX_HISTORY
+                while cut < len(history) and history[cut].get("role") != "user":  # 切点往后挪到 user
+                    cut +=1
+                if cut >= len(history):
+                    cut = len(history) - 1
+            else:
+                cut = 0
+
+            summary = (req.summary or "").strip()
+            already = min(max(req.summary_count, 0), len(history))           # 已摘要的前缀条数，防越界
+
+            if cut > already:
+                summary = await summarize_history(summary, history[already:cut])
+                already = cut
+
+                yield sse({"type": "summary", "text": summary, "count": already})
+
+            system_text = config.AGENT_SYSTEM_PROMPT
+
+            if summary:
+                system_text += f"\n\n【历史对话摘要】\n{summary}"
+
+
+
             working = [
-                {"role": "system", "content": config.AGENT_SYSTEM_PROMPT},
-                *req.messages,
+                {"role": "system", "content": system_text},
+                *history[already:],
             ]
 
             finished = False            # 标记：模型是否已经"不再调工具、直接给出回答"
